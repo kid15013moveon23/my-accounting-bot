@@ -1,0 +1,55 @@
+name: COO morning Dec 4 one-time resend
+on:
+  push:
+    branches: ['coo/diagnose-render-20261204']
+    paths: ['.github/workflows/coo-morning-20261204-replay.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: coo-live-delivery
+  cancel-in-progress: false
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d52baeb4aecf16364e1d6cacf51688ec29b652c7
+          fetch-depth: 8
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install image and encryption dependencies
+        run: python -m pip install requests==2.32.5 Pillow==11.3.0 cryptography==46.0.3
+      - name: Install Chinese font
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+      - name: Validate encryption and transports
+        run: python -m unittest discover -s coo -p 'test_*.py' -v
+      - name: Decrypt, render and deliver photos once
+        id: delivery
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          original=2af8bb1e8b815346e0cdc837316bfa727fb19d84
+          before=$(git rev-parse "$original^")
+          expected="inbox/2026-12-04-morning.json"
+          test "$(git diff --name-only "$before" "$original")" = "$expected"
+          test "$(git rev-parse "HEAD:$expected")" = "$(git rev-parse "$original:$expected")"
+          replay_event="$RUNNER_TEMP/coo-dec4-original-event.json"
+          printf '{"before":"%s","after":"%s"}\n' "$before" "$original" > "$replay_event"
+          GITHUB_EVENT_PATH="$replay_event" python coo/deliver.py
+
+      - name: Retain delivery ledger for replay protection
+        if: always() && steps.delivery.outputs.ledger_name != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.delivery.outputs.ledger_name }}
+          path: ${{ runner.temp }}/coo-receipt/receipt.json
+          retention-days: 90
+          if-no-files-found: ignore
