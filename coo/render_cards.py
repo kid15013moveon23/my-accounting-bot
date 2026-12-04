@@ -82,17 +82,46 @@ def render_cards(payload, output_dir, font_path=None):
                 y+=22
         if card.get('table'):
             rows=card['table']
-            draw.rounded_rectangle((PAD-20,y-12,WIDTH-PAD+20,y+len(rows)*78+12),radius=20,fill='white')
-            for rowindex,row in enumerate(rows):
-                if len(row)!=3:
-                    raise ValueError('Cards use three-column mobile tables')
-                color='#60758A' if rowindex==0 else '#172F48'
-                if rowindex:
-                    draw.line((PAD,y-8,WIDTH-PAD,y-8),fill='#E8EEF4',width=2)
-                for x,value in zip((PAD,310,775),row):
-                    draw.text((x,y),str(value),font=fonts[34],fill=color)
-                y+=78
-            y+=38
+            if all(len(row) == 3 for row in rows):
+                draw.rounded_rectangle((PAD-20,y-12,WIDTH-PAD+20,y+len(rows)*78+12),radius=20,fill='white')
+                for rowindex,row in enumerate(rows):
+                    color='#60758A' if rowindex==0 else '#172F48'
+                    if rowindex:
+                        draw.line((PAD,y-8,WIDTH-PAD,y-8),fill='#E8EEF4',width=2)
+                    for x,value in zip((PAD,310,775),row):
+                        draw.text((x,y),str(value),font=fonts[34],fill=color)
+                    y+=78
+                y+=38
+            elif payload.get('kind') == 'morning':
+                # Morning comparison tables can carry additional date or change columns.
+                # Keep every cell and wrap it within its own column instead of truncating.
+                columns = max(len(row) for row in rows)
+                cell_width = (WIDTH - 2 * PAD) / columns
+                size = 26
+                laid_out = [
+                    [wrap(value, size, max(20, cell_width - 18)) for value in row]
+                    for row in rows
+                ]
+                heights = [
+                    max(54, 22 + 32 * max((len(lines) for lines in cells), default=0))
+                    for cells in laid_out
+                ]
+                draw.rounded_rectangle(
+                    (PAD-20, y-12, WIDTH-PAD+20, y+sum(heights)+12),
+                    radius=20, fill='white',
+                )
+                for i, (cells, height) in enumerate(zip(laid_out, heights)):
+                    if i:
+                        draw.line((PAD, y-8, WIDTH-PAD, y-8), fill='#E8EEF4', width=2)
+                    color = '#60758A' if i == 0 else '#172F48'
+                    for j, lines in enumerate(cells):
+                        for k, line in enumerate(lines):
+                            draw.text((round(PAD + j * cell_width), y+32*k), line,
+                                      font=fonts[size], fill=color)
+                    y += height
+                y += 38
+            else:
+                raise ValueError('Cards use three-column mobile tables')
         for section in card.get('sections',[]):
             text(section['heading'],38,'#126F78')
             y+=6
