@@ -1,0 +1,87 @@
+name: COO Dec 5 render-only diagnostic
+on:
+  push:
+    branches: [coo/diagnose-render-20261204]
+    paths: [.github/workflows/coo_render_only_20261205.yml]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4e80d9a22220c4f3599bddbbe039e07d6b310775
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install Pillow==11.3.0 cryptography==46.0.3
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+      - name: Validate original envelope without sending
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import socket
+          import sys
+          import tempfile
+          import traceback
+          from pathlib import Path
+
+          def network_disabled(*args, **kwargs):
+              raise RuntimeError("network disabled during validation")
+
+          socket.socket.connect = network_disabled
+          socket.socket.connect_ex = network_disabled
+          socket.create_connection = network_disabled
+          sys.path.insert(0, "coo")
+          from crypto_transport import unseal
+          from render_cards import render_cards
+
+          def fail(code):
+              print("COO_RENDER_CHECK=" + code, flush=True)
+              raise SystemExit(1)
+
+          token = os.environ.pop("TG_TOKEN", "")
+          if not token:
+              fail("RUNNER_SECRET_UNAVAILABLE")
+          try:
+              envelope = json.loads(Path("inbox/2026-12-05-morning.json").read_text())
+              payload = unseal(envelope, token)
+          except Exception:
+              fail("INPUT_DECRYPT_FAILED")
+          finally:
+              del token
+
+          if payload.get("report_id") != "2026-12-05-morning" or payload.get("kind") != "morning":
+              fail("REPORT_ID_OR_KIND_MISMATCH")
+          if not str(payload.get("date", "")).startswith("2026-12-05"):
+              fail("REPORT_DATE_MISMATCH")
+          caption = payload.get("caption", payload["date"] + " COO")
+          if not isinstance(caption, str):
+              fail("CAPTION_NOT_TEXT")
+          if len(caption) > 1024:
+              fail("CAPTION_OVER_1024")
+
+          allowed = {
+              "Use one to ten readable highlight cards": "CARD_COUNT_OUT_OF_RANGE",
+              "Eight products required": "CHART_REQUIRES_8_PRODUCTS",
+              "Cards use three-column mobile tables": "TABLE_ROW_REQUIRES_3_CELLS",
+              "Card too long for Telegram reading; split highlights": "CARD_HEIGHT_OVER_LIMIT",
+          }
+          try:
+              with tempfile.TemporaryDirectory() as tmp:
+                  render_cards(payload, tmp)
+          except ValueError as exc:
+              for frame in traceback.extract_tb(exc.__traceback__):
+                  if Path(frame.filename).name == "render_cards.py":
+                      print(f"COO_RENDER_LINE={frame.lineno}", flush=True)
+              fail(allowed.get(str(exc), "OTHER_RENDER_VALUE_ERROR"))
+          except Exception:
+              fail("OTHER_RENDER_ERROR")
+          print("COO_RENDER_CHECK=PASS")
+          PY
