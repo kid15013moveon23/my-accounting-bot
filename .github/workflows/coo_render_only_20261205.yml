@@ -17,8 +17,258 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install Pillow==11.3.0 cryptography==46.0.3
+      - run: python -m pip install requests==2.32.5 Pillow==11.3.0 cryptography==46.0.3
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+      - name: Verify morning pagination against regression cases
+        run: |
+          cat > coo/render_cards.py <<'COO_RENDERER'
+          """Render source-grounded COO highlight cards for inline Telegram photos."""
+          import json
+          import os
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+          
+          WIDTH = 1080
+          PAD = 60
+          
+          
+          class _MorningCardTooTall(ValueError):
+              def __init__(self, index):
+                  super().__init__('Card too long for Telegram reading; split highlights')
+                  self.index = index
+          
+          
+          def _split_morning_card(card):
+              """Split content in display order without dropping any source cells or bullets."""
+              left, right = dict(card), dict(card)
+              blocks = ('chart', 'dashboard', 'table', 'sections')
+              for field in blocks:
+                  right.pop(field, None)
+              title = str(card['title'])
+              right['title'] = title if title.endswith('（續）') else title + '（續）'
+              sections = [s for s in card.get('sections', []) if s.get('items') or s.get('heading')]
+              if len(sections) > 1:
+                  cut = len(sections) // 2
+                  left['sections'], right['sections'] = sections[:cut], sections[cut:]
+                  return left, right
+              if sections and len(sections[0].get('items', [])) > 1:
+                  section = sections[0]
+                  items = section['items']
+                  cut = len(items) // 2
+                  left['sections'] = [dict(section, items=items[:cut])]
+                  right['sections'] = [dict(section, items=items[cut:])]
+                  return left, right
+              if sections and any(card.get(f) for f in blocks[:-1]):
+                  left.pop('sections', None)
+                  right['sections'] = sections
+                  return left, right
+              if sections and sections[0].get('items'):
+                  item = sections[0]['items'][0]
+                  if isinstance(item, str) and len(item) > 120:
+                      cut = len(item) // 2
+                      left['sections'] = [dict(sections[0], items=[item[:cut]])]
+                      right['sections'] = [dict(sections[0], items=[item[cut:]])]
+                      return left, right
+              rows = card.get('table') or []
+              if len(rows) > 2:
+                  cut = 1 + (len(rows) - 1) // 2
+                  left['table'], right['table'] = rows[:cut], [rows[0], *rows[cut:]]
+                  return left, right
+              if rows and (card.get('chart') or card.get('dashboard')):
+                  left.pop('table', None)
+                  right['table'] = rows
+                  return left, right
+              dashboard = card.get('dashboard') or {}
+              metrics = dashboard.get('metrics') or []
+              if len(metrics) > 1:
+                  cut = len(metrics) // 2
+                  left['dashboard'] = dict(dashboard, metrics=metrics[:cut])
+                  right['dashboard'] = dict(dashboard, metrics=metrics[cut:])
+                  return left, right
+              if card.get('chart') and dashboard:
+                  left.pop('dashboard', None)
+                  right['dashboard'] = dashboard
+                  return left, right
+              return None
+          
+          
+          def render_cards(payload, output_dir, font_path=None):
+              if payload.get('kind') != 'morning':
+                  return _render_cards(payload, output_dir, font_path)
+              cards = list(payload['cards'])
+              while True:
+                  try:
+                      return _render_cards(dict(payload, cards=cards), output_dir, font_path)
+                  except _MorningCardTooTall as exc:
+                      pieces = _split_morning_card(cards[exc.index])
+                      if pieces is None or len(cards) >= 10:
+                          raise ValueError(str(exc)) from None
+                      cards[exc.index:exc.index+1] = pieces
+          
+          
+          def _render_cards(payload, output_dir, font_path=None):
+              font_path = font_path or os.environ.get('COO_FONT_PATH', '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
+              fonts = {size: ImageFont.truetype(font_path, size) for size in (26, 30, 34, 38, 44, 54)}
+              out = Path(output_dir)
+              out.mkdir(parents=True, exist_ok=True)
+              paths = []
+              cards = payload['cards']
+              if not 1 <= len(cards) <= 10:
+                  raise ValueError('Use one to ten readable highlight cards')
+              for index, card in enumerate(cards):
+                  canvas = Image.new('RGB', (WIDTH, 6000), '#F1F4F8')
+                  draw = ImageDraw.Draw(canvas)
+                  y = 0
+                  def wrap(text, size, limit):
+                      lines, line = [], ''
+                      for char in str(text):
+                          if char == '\n':
+                              lines.append(line)
+                              line = ''
+                          elif draw.textlength(line + char, font=fonts[size]) > limit:
+                              lines.append(line)
+                              line = char
+                          else:
+                              line += char
+                      if line:
+                          lines.append(line)
+                      return lines
+                  def text(value, size=34, color='#283A50', x=PAD, gap=14):
+                      nonlocal y
+                      for line in wrap(value, size, WIDTH-PAD-x):
+                          draw.text((x,y),line,font=fonts[size],fill=color)
+                          y += size + gap
+                  draw.rectangle((0,0,WIDTH,240),fill='#102C48')
+                  y=40
+                  text(card['title'],54,'#FFFFFF')
+                  text(payload['date']+'  |  '+str(index+1)+' / '+str(len(cards)),30,'#BED4E8')
+                  y=265
+                  text(payload['notice'],30,'#9A5B10')
+                  y += 18
+                  if card.get('chart'):
+                      chart=card['chart']
+                      labels=chart['labels']; previous=chart['previous']; current=chart['current']
+                      if not (len(labels)==len(previous)==len(current)==8):raise ValueError('Eight products required')
+                      def fmt(v):
+                          return ('-' if v<0 else '')+('%0.1f万'%(abs(v)/10000))
+                      top=y+38; graph_h=410; base=top+230
+                      max_abs=max(1,max(abs(float(v)) for v in previous+current))
+                      draw.line((PAD,base,WIDTH-PAD,base),fill='#BCC8D3',width=3)
+                      for i,label in enumerate(labels):
+                          xc=PAD+56+i*119
+                          for j,(v,color) in enumerate(((float(previous[i]),'#5683D8'),(float(current[i]),'#4B9C85'))):
+                              h=round(abs(v)/max_abs*188); x=xc+(j*36)-24
+                              if v>=0:draw.rounded_rectangle((x,base-h,x+32,base),radius=5,fill=color)
+                              else:draw.rounded_rectangle((x,base,x+32,base+h),radius=5,fill=color)
+                              val=fmt(v)
+                              tw=draw.textlength(val,font=fonts[26]); tx=x+16-tw/2
+                              ty=base-h-(75 if j==0 else 28) if v>=0 else base+h+(5 if j==0 else 47)
+                              draw.text((tx,ty),val,font=fonts[26],fill='#24394F')
+                          tw=draw.textlength(str(label),font=fonts[30])
+                          draw.text((xc-tw/2+6,base+205),str(label),font=fonts[30],fill='#20374B')
+                      y=top+graph_h+80
+                      text('■ 前期    ■ 本期  |  标签显示实际金额（万）',26,'#586A7D')
+                      y+=15
+                  if card.get('dashboard'):
+                      dashboard=card['dashboard']; names=['RT','MT','总']; metrics=dashboard['metrics']
+                      for name in names:
+                          text(name+'  核心指标',38,'#126F78'); y+=5
+                          data=dashboard[name]
+                          for metric in metrics:
+                              item=data[metric]
+                              text(metric+'：'+str(item['value'])+'  ('+str(item['delta'])+')',30)
+                          y+=22
+                  if card.get('table'):
+                      rows=card['table']
+                      if all(len(row) == 3 for row in rows):
+                          draw.rounded_rectangle((PAD-20,y-12,WIDTH-PAD+20,y+len(rows)*78+12),radius=20,fill='white')
+                          for rowindex,row in enumerate(rows):
+                              color='#60758A' if rowindex==0 else '#172F48'
+                              if rowindex:
+                                  draw.line((PAD,y-8,WIDTH-PAD,y-8),fill='#E8EEF4',width=2)
+                              for x,value in zip((PAD,310,775),row):
+                                  draw.text((x,y),str(value),font=fonts[34],fill=color)
+                              y+=78
+                          y+=38
+                      elif payload.get('kind') == 'morning':
+                          # Morning comparison tables can carry additional date or change columns.
+                          # Keep every cell and wrap it within its own column instead of truncating.
+                          columns = max(len(row) for row in rows)
+                          cell_width = (WIDTH - 2 * PAD) / columns
+                          size = 26
+                          laid_out = [
+                              [wrap(value, size, max(20, cell_width - 18)) for value in row]
+                              for row in rows
+                          ]
+                          heights = [
+                              max(54, 22 + 32 * max((len(lines) for lines in cells), default=0))
+                              for cells in laid_out
+                          ]
+                          draw.rounded_rectangle(
+                              (PAD-20, y-12, WIDTH-PAD+20, y+sum(heights)+12),
+                              radius=20, fill='white',
+                          )
+                          for i, (cells, height) in enumerate(zip(laid_out, heights)):
+                              if i:
+                                  draw.line((PAD, y-8, WIDTH-PAD, y-8), fill='#E8EEF4', width=2)
+                              color = '#60758A' if i == 0 else '#172F48'
+                              for j, lines in enumerate(cells):
+                                  for k, line in enumerate(lines):
+                                      draw.text((round(PAD + j * cell_width), y+32*k), line,
+                                                font=fonts[size], fill=color)
+                              y += height
+                          y += 38
+                      else:
+                          raise ValueError('Cards use three-column mobile tables')
+                  for section in card.get('sections',[]):
+                      text(section['heading'],38,'#126F78')
+                      y+=6
+                      for item in section['items']:
+                          text('• '+item,34)
+                          y+=12
+                      y+=20
+                  text(card.get('footer','来源：Teams｜缺失数据不推算'),26,'#687C90')
+                  y+=35
+                  if y>2400:
+                      if payload.get('kind') == 'morning':
+                          raise _MorningCardTooTall(index)
+                      raise ValueError('Card too long for Telegram reading; split highlights')
+                  path=out / ('coo-card-'+str(index+1)+'.jpg')
+                  canvas.crop((0,0,WIDTH,y)).save(path,quality=95,subsampling=0)
+                  paths.append(path)
+              return paths
+          
+          
+          if __name__=='__main__':
+              import sys
+              render_cards(json.loads(Path(sys.argv[1]).read_text(encoding='utf-8')),sys.argv[2])
+          COO_RENDERER
+          python -m unittest discover -s coo -p 'test_*.py'
+          python - <<'COO_SYNTHETIC'
+          import copy, sys, tempfile
+          sys.path.insert(0, "coo")
+          from render_cards import render_cards, _split_morning_card
+          from PIL import Image
+          rows = [["指標", "昨日", "今日", "變化"]] + [[str(i)] * 4 for i in range(18)]
+          items = [("段落" + str(i) + "保留報告內容" * 8) for i in range(38)]
+          card = {"title": "晨報", "table": rows, "sections": [{"heading": "分析", "items": items}]}
+          first, second = _split_morning_card(card)
+          assert first["table"] == rows
+          assert first["sections"][0]["items"] + second["sections"][0]["items"] == items
+          report = {"kind":"morning","date":"2026-12-05","notice":"合成測試","cards":[card]}
+          before = copy.deepcopy(report)
+          with tempfile.TemporaryDirectory() as tmp:
+              paths = render_cards(report, tmp)
+              assert 1 < len(paths) <= 10
+              for path in paths:
+                  with Image.open(path) as im:
+                      assert im.width == 1080 and im.height <= 2400
+          assert report == before
+          with tempfile.TemporaryDirectory() as tmp:
+              fee = dict(report, kind="fees", cards=[{"title": "費率", "table": [["類別","金額","費率"],["RT","100","1%"]]}])
+              assert len(render_cards(fee, tmp)) == 1
+          print("COO_SYNTHETIC_CHECK=PASS")
+          COO_SYNTHETIC
       - name: Validate original envelope without sending
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
@@ -75,7 +325,13 @@ jobs:
           }
           try:
               with tempfile.TemporaryDirectory() as tmp:
-                  render_cards(payload, tmp)
+                  paths = render_cards(payload, tmp)
+                  from PIL import Image
+                  for image_path in paths:
+                      with Image.open(image_path) as card_image:
+                          if card_image.width != 1080 or card_image.height > 2400:
+                              fail('OUTPUT_SIZE_NOT_SUPPORTED')
+                  print(f'COO_RENDER_CARD_COUNT={len(paths)}')
           except ValueError as exc:
               for frame in traceback.extract_tb(exc.__traceback__):
                   if Path(frame.filename).name == "render_cards.py":
