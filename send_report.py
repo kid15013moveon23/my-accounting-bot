@@ -64,6 +64,7 @@ DEPARTMENTS = [
         "worksheet": "每日数据",
         "date_col":  0,
         "direction": "bottom",
+        "date_no_year": True,   # 表尾新增了空的年度区块，日期不含年份，须用原始日期值比对
         "columns": {
             "注册": 1,  "首存": 2,
             "存款": 8,  "提款": 11, "存提差": 12,
@@ -77,6 +78,7 @@ DEPARTMENTS = [
         "worksheet": "每日数据",
         "date_col":  0,
         "direction": "bottom",
+        "date_no_year": True,   # 表尾新增了空的年度区块，日期不含年份，须用原始日期值比对
         "columns": {
             "注册": 1,  "首存": 2,
             "存款": 8,  "提款": 11, "存提差": 12,
