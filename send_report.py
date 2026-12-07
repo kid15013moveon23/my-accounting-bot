@@ -31,6 +31,9 @@ MONTHLY_REVIEW   = os.environ.get('MONTHLY_REVIEW', '').strip()
 # 只出趋势图模式（TG /chart）：填天数，如 '30'；留空 = 不启用
 CHART_ONLY       = os.environ.get('CHART_ONLY', '').strip()
 
+# 纯数据模式：填任意值 = 不出趋势图（配合不传 CLAUDE_API_KEY 就是纯原始数据）
+SKIP_CHARTS      = os.environ.get('SKIP_CHARTS', '').strip()
+
 # 指定日报要报哪一天：'YYYY-MM-DD'；留空 = 昨天
 # 重抓（/update、/month）完重发时会带上，让日报对准你指定的那天
 REPORT_DATE      = os.environ.get('REPORT_DATE', '').strip()
@@ -92,6 +95,7 @@ DEPARTMENTS = [
         "worksheet": "每日数据",
         "date_col":  0,
         "direction": "bottom",
+        "date_no_year": True,   # 多年度区块且日期不含年份，用原始日期值比对才不会抓错年
         "columns": {
             "注册": 1,  "首存": 3,
             "存款": 9,  "提款": 12, "存提差": 13,
@@ -118,6 +122,7 @@ DEPARTMENTS = [
         "worksheet": "每日基础数据",
         "date_col":  0,
         "direction": "bottom",
+        "date_no_year": True,   # 多年度区块且日期不含年份，用原始日期值比对才不会抓错年
         "columns": {
             "注册": 1,  "首存": 2,
             "存款": 8,  "提款": 11, "存提差": 12,
@@ -131,6 +136,7 @@ DEPARTMENTS = [
         "worksheet": "网站基本日数据",
         "date_col":  0,
         "direction": "bottom",
+        "date_no_year": True,   # 多年度区块且日期不含年份，用原始日期值比对才不会抓错年
         "columns": {
             "注册": 1,  "首存": 3,   # D列=首存人数；C列(2)是「注册已存人数」，口径不同
             "存款": 8,  "提款": 9,  "存提差": 10,
@@ -1507,7 +1513,8 @@ async def main():
 
     # 7. 发送消息（原始数据 → 趋势图 → AI 分析）
     await bot.send_message(chat_id=TG_CHAT_ID, text=raw_report)
-    await send_trend_charts(bot, yesterday, days=30)
+    if not SKIP_CHARTS:
+        await send_trend_charts(bot, yesterday, days=30)
     if ai_report:
         trend_note = "（含日/周/月趋势对比）" if has_history else "（历史数据积累中，趋势对比将在明日起生效）"
         ai_message = f"🤖 {date_label} COO 经营简报 {trend_note}\n\n{ai_report}"
