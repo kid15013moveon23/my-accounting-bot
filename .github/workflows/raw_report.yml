@@ -1,0 +1,31 @@
+name: 纯数据日报（无 AI、无图）
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: '要报的日期，格式 2026-12-06（留空 = 昨天）'
+        required: false
+        default: ''
+
+jobs:
+  raw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 安装依赖
+        run: pip install gspread google-auth python-telegram-bot==21.6 pytz anthropic
+      - name: 只发原始数据
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+          HISTORY_SHEET_ID: ${{ secrets.HISTORY_SHEET_ID }}
+          # 不传 CLAUDE_API_KEY → 不跑 AI 分析，也不会发「AI 暂时不可用」
+          SKIP_CHARTS: '1'
+          REPORT_DATE: ${{ inputs.date }}
+        run: python send_report.py
