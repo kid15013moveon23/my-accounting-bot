@@ -299,19 +299,33 @@ def pct_change(new: float, old: float) -> str:
     return f"{sign}{change:.1f}%"
 
 # ─── Fetch ────────────────────────────────────────────────────────────────────
+# ─── 工作表快取：同一次执行里同一张分页只读一次 ────────────────────────────────
+# Sheets 的「每分钟读取请求」有上限，加了区间分析后一次日报的读取量翻倍，
+# 曾在 AI 失败、没有自然停顿时直接打满限额。
+_WS_CACHE = {}
+
+def read_sheet(sheet_id: str, ws_hint: str, date_col: int = None, want_dates: bool = False):
+    """回传 (all_data, real_dates)。real_dates 只有 want_dates=True 才会去读。"""
+    key = (sheet_id, ws_hint)
+    if key not in _WS_CACHE:
+        ss = client.open_by_key(sheet_id)
+        ws = pick_worksheet(ss, ws_hint)
+        _WS_CACHE[key] = {"ws": ws, "data": ws.get_all_values(), "dates": None, "dates_loaded": False}
+    entry = _WS_CACHE[key]
+    if want_dates and not entry["dates_loaded"]:
+        entry["dates"] = load_real_dates(entry["ws"], date_col, len(entry["data"]))
+        entry["dates_loaded"] = True
+    return entry["data"], (entry["dates"] if want_dates else None)
+
 def fetch(dept, yesterday, max_retries=3):
     label = dept["label"]
     for attempt in range(max_retries):
         try:
-            ss       = client.open_by_key(dept["sheet_id"])
-            ws       = pick_worksheet(ss, dept["worksheet"])
-            all_data = ws.get_all_values()
+            all_data, real_dates = read_sheet(
+                dept["sheet_id"], dept["worksheet"],
+                dept["date_col"], bool(dept.get("date_no_year")))
             if not all_data:
                 return f"【{label}】⚠️ 空表", None, None
-
-            real_dates = None
-            if dept.get("date_no_year"):
-                real_dates = load_real_dates(ws, dept["date_col"], len(all_data))
 
             row, date_str, exact = find_data_row(
                 all_data, dept["direction"], dept["date_col"], yesterday, real_dates
@@ -652,12 +666,10 @@ def fetch_bucket_rows(dept, dates):
     if not cfg:
         return {}
     try:
-        ss = client.open_by_key(dept["sheet_id"])
-        ws = pick_worksheet(ss, cfg["ws"] or dept["worksheet"])
-        all_data = ws.get_all_values()
-        # UED 主表年份只存在原始值里，必须精确比对，否则会抓到去年同日
-        real_dates = (load_real_dates(ws, cfg["date_col"], len(all_data))
-                      if cfg["ws"] is None and dept.get("date_no_year") else None)
+        # 区间就在主表时（RT 三家）会直接命中快取，不会重复读取
+        all_data, real_dates = read_sheet(
+            dept["sheet_id"], cfg["ws"] or dept["worksheet"], cfg["date_col"],
+            bool(cfg["ws"] is None and dept.get("date_no_year")))
     except Exception as e:
         print(f"[区间] {dept['label']} 读取失败: {e}")
         return {}
@@ -1146,7 +1158,8 @@ def trend_series(end: datetime, days: int = 30):
 
     # 刚跑完重抓时 Sheets 读取配额可能暂时打满，退避重试几次
     rows, last_err = None, None
-    for attempt in range(3):
+    waits = [30, 60, 90]          # 每分钟限额的窗口要整个跨过去
+    for attempt in range(4):
         try:
             ws   = client.open_by_key(HISTORY_SHEET_ID).worksheets()[0]
             rows = ws.get_all_values()[1:]
@@ -1154,8 +1167,8 @@ def trend_series(end: datetime, days: int = 30):
         except Exception as ex:
             last_err = ex
             print(f"[Trend] 历史表读取失败（第 {attempt + 1} 次）: {ex}")
-            if attempt < 2:
-                time.sleep(25)
+            if attempt < len(waits):
+                time.sleep(waits[attempt])
     if rows is None:
         return out, [READ_ERR + str(last_err)]
 
